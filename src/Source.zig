@@ -1,0 +1,312 @@
+//! One parsed file, and the questions the rules ask about it: what encloses a token, and what the comments say. The
+//! parser is the compiler's own, `std.zig.Ast`. It keeps no comments besides doc comments, so `lines` has them.
+//!
+//! Rules mostly walk `nodes` or the tokens in order, and ask here for what is around one.
+
+const Source = @This();
+
+const std = @import("std");
+const Ast = std.zig.Ast;
+const Node = Ast.Node;
+const Token = Ast.TokenIndex;
+
+/// From the root of the package, with `/` on every system.
+path: []const u8,
+kind: Kind,
+tree: Ast,
+/// By line, counted from 0.
+lines: []const Line,
+functions: []const Function,
+tests: []const Span,
+/// What `defer` and `errdefer` run.
+deferred: []const Span,
+
+/// Some rules hold only for code that others build on.
+pub const Kind = enum {
+    library,
+    /// Examples, benchmarks and tools: whoever runs them reads their code, not their documentation.
+    app,
+    @"test",
+    /// `build.zig`: runs on the developer's machine, and cannot recover from anything.
+    build,
+
+    fn of(path: []const u8) Kind {
+        const file = std.fs.path.basenamePosix(path);
+        if (std.mem.eql(u8, file, "build.zig")) return .build;
+        var folders = std.mem.splitScalar(u8, path[0 .. path.len - file.len], '/');
+        while (folders.next()) |folder| {
+            if (std.mem.eql(u8, folder, "tests")) return .@"test";
+            for ([_][]const u8{ "examples", "bench", "tools", "template" }) |app| if (std.mem.eql(u8, folder, app)) return .app;
+        }
+        return if (std.mem.eql(u8, file, "main.zig")) .app else .library;
+    }
+};
+
+/// What is on a line of the file.
+pub const Line = struct {
+    /// Offset of its first byte.
+    start: usize,
+    /// After the slashes, trimmed. Not doc comments.
+    comment: ?[]const u8 = null,
+    has_code: bool = false,
+};
+
+/// Tokens, both ends included.
+pub const Span = struct {
+    first: Token,
+    last: Token,
+
+    /// Whether `token` is between the ends.
+    pub fn contains(self: Span, token: Token) bool {
+        return token >= self.first and token <= self.last;
+    }
+};
+
+/// A function with a body.
+pub const Function = struct {
+    proto: Ast.full.FnProto,
+    name: []const u8,
+    body: Node.Index,
+    span: Span,
+};
+
+/// Everything is allocated in `arena`, and `text` has to live as long.
+pub fn init(arena: std.mem.Allocator, path: []const u8, text: [:0]const u8) std.mem.Allocator.Error!Source {
+    const is_zon = std.mem.endsWith(u8, path, ".zon");
+    var self: Source = .{
+        .path = path,
+        .kind = .of(path),
+        .tree = try .parse(arena, text, .{ .mode = if (is_zon) .zon else .zig }),
+        .lines = &.{},
+        .functions = &.{},
+        .tests = &.{},
+        .deferred = &.{},
+    };
+    self.lines = try linesOf(arena, &self.tree);
+    if (is_zon or self.tree.errors.len != 0) return self;
+
+    var functions: std.ArrayList(Function) = .empty;
+    var tests: std.ArrayList(Span) = .empty;
+    var deferred: std.ArrayList(Span) = .empty;
+    for (0..self.tree.nodes.len) |i| {
+        const node = self.nodeAt(i);
+        switch (self.tree.nodeTag(node)) {
+            .fn_decl => {
+                const buffer = try arena.create([1]Node.Index);
+                const proto = self.tree.fullFnProto(buffer, node) orelse continue;
+                try functions.append(arena, .{
+                    .proto = proto,
+                    .name = if (proto.name_token) |token| self.name(token) else "",
+                    .body = self.tree.nodeData(node).node_and_node[1],
+                    .span = self.span(node),
+                });
+            },
+            .test_decl => try tests.append(arena, self.span(node)),
+            .@"defer", .@"errdefer" => try deferred.append(arena, self.span(node)),
+            else => {},
+        }
+    }
+    self.functions = functions.items;
+    self.tests = tests.items;
+    self.deferred = deferred.items;
+    return self;
+}
+
+fn linesOf(arena: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]const Line {
+    var lines: std.ArrayList(Line) = .empty;
+    try lines.append(arena, .{ .start = 0 });
+    for (tree.source, 0..) |byte, i| if (byte == '\n') try lines.append(arena, .{ .start = i + 1 });
+
+    // Between two tokens there is only space and comments.
+    var line: usize = 0;
+    var at: usize = 0;
+    for (0..tree.tokens.len) |i| {
+        const token: Token = @intCast(i);
+        const start = tree.tokenStart(token);
+        while (at < start) {
+            const end = if (line + 1 < lines.items.len) lines.items[line + 1].start else tree.source.len;
+            const gap = tree.source[at..@min(start, end)];
+            if (std.mem.find(u8, gap, "//")) |slashes|
+                lines.items[line].comment = std.mem.trim(u8, gap[slashes + 2 ..], " \t\r\n");
+            at += gap.len;
+            if (at == end and line + 1 < lines.items.len) line += 1;
+        }
+        if (tree.tokenTag(token) == .eof) break;
+        at = start + tree.tokenSlice(token).len;
+        lines.items[line].has_code = true;
+        // A line of a doc comment or of a multiline string may hold its own end.
+        while (line + 1 < lines.items.len and at >= lines.items[line + 1].start) line += 1;
+    }
+    return lines.items;
+}
+
+/// Counts from 0, for `lines`.
+pub fn lineOf(self: *const Source, token: Token) usize {
+    const start = self.tree.tokenStart(token);
+    return std.sort.upperBound(Line, self.lines, @as(usize, start), struct {
+        fn order(offset: usize, line: Line) std.math.Order {
+            return std.math.order(offset, line.start);
+        }
+    }.order) - 1;
+}
+
+/// The nodes are in no useful order, but every one is there: `for (0..tree.nodes.len) |i|`.
+pub fn nodeAt(_: *const Source, i: usize) Node.Index {
+    return @fromBackingInt(@as(u32, @intCast(i)));
+}
+
+/// The tokens of `node` and all in it.
+pub fn span(self: *const Source, node: Node.Index) Span {
+    return .{ .first = self.tree.firstToken(node), .last = self.tree.lastToken(node) };
+}
+
+/// An identifier, without the `@""` it may have.
+pub fn name(self: *const Source, token: Token) []const u8 {
+    const slice = self.tree.tokenSlice(token);
+    return if (std.mem.startsWith(u8, slice, "@\"")) slice[2 .. slice.len - 1] else slice;
+}
+
+/// Whether the tokens from `first` on are these.
+pub fn isAt(self: *const Source, first: Token, tags: []const std.zig.Token.Tag) bool {
+    const all = self.tree.tokens.items(.tag);
+    return std.mem.startsWith(std.zig.Token.Tag, all[@min(first, all.len)..], tags);
+}
+
+/// Whether `token` is this builtin, such as "@import".
+pub fn isBuiltin(self: *const Source, token: Token, builtin: []const u8) bool {
+    return self.tree.tokenTag(token) == .builtin and std.mem.eql(u8, self.tree.tokenSlice(token), builtin);
+}
+
+/// The first token in `where` with this tag.
+pub fn find(self: *const Source, where: Span, tag: std.zig.Token.Tag) ?Token {
+    for (where.first..where.last + 1) |i| if (self.tree.tokenTag(@intCast(i)) == tag) return @intCast(i);
+    return null;
+}
+
+/// Where `where` mentions a variable, not a field or a member of the same name.
+pub fn findVariable(self: *const Source, where: Span, variable: []const u8) ?Token {
+    for (where.first..where.last + 1) |i| {
+        const token: Token = @intCast(i);
+        if (self.tree.tokenTag(token) != .identifier or !std.mem.eql(u8, self.name(token), variable)) continue;
+        if (token == 0 or self.tree.tokenTag(token - 1) != .period) return token;
+    }
+    return null;
+}
+
+/// The innermost function around `token`.
+pub fn enclosingFunction(self: *const Source, token: Token) ?Function {
+    var innermost: ?Function = null;
+    for (self.functions) |function| {
+        if (!function.span.contains(token)) continue;
+        if (innermost == null or function.span.first > innermost.?.span.first) innermost = function;
+    }
+    return innermost;
+}
+
+/// In a test, in a file of tests, or below the first test, where only its helpers are. A panic or a leak there fails the
+/// test, which is its job.
+pub fn isTest(self: *const Source, token: Token) bool {
+    if (self.kind == .@"test") return true;
+    for (self.tests) |each| if (token >= each.first) return true;
+    return false;
+}
+
+/// In a `deinit`, or run by `defer`: nobody is left to take an error.
+pub fn isCleanup(self: *const Source, token: Token) bool {
+    if (isIn(self.deferred, token)) return true;
+    const function = self.enclosingFunction(token) orelse return false;
+    return std.mem.eql(u8, function.name, "deinit");
+}
+
+fn isIn(spans: []const Span, token: Token) bool {
+    for (spans) |each| if (each.contains(token)) return true;
+    return false;
+}
+
+/// Whether a comment explains `token`: on its line, right above it, or right above its statement.
+pub fn isExplained(self: *const Source, token: Token) bool {
+    const line = self.lineOf(token);
+    if (isReason(self.lines[line])) return true;
+    if (self.hasReasonAbove(line)) return true;
+    return self.hasReasonAbove(self.lineOf(self.statementStart(token)));
+}
+
+/// The first token of the statement or declaration around `token`.
+fn statementStart(self: *const Source, token: Token) Token {
+    var depth: usize = 0;
+    var first = token;
+    while (first > 0) : (first -= 1) switch (self.tree.tokenTag(first - 1)) {
+        .r_paren => depth += 1,
+        // Out of the arguments that hold `token`, when none was open.
+        .l_paren => depth -|= 1,
+        .semicolon, .r_brace, .doc_comment, .container_doc_comment => if (depth == 0) return first,
+        // `.{` goes on.
+        .l_brace => if (depth == 0 and (first < 2 or self.tree.tokenTag(first - 2) != .period)) return first,
+        else => {},
+    };
+    return first;
+}
+
+fn hasReasonAbove(self: *const Source, line: usize) bool {
+    return line > 0 and !self.lines[line - 1].has_code and isReason(self.lines[line - 1]);
+}
+
+fn isReason(line: Line) bool {
+    const comment = line.comment orelse return false;
+    return comment.len != 0 and !std.mem.startsWith(u8, comment, "lint:");
+}
+
+/// The error set of a function is not empty: it may fail.
+pub fn canFail(self: *const Source, function: Function) bool {
+    const returned = function.proto.ast.return_type.unwrap() orelse return false;
+    return self.tree.nodeTag(returned) == .error_union or self.tree.tokenTag(self.tree.firstToken(returned) - 1) == .bang;
+}
+
+test "comments are found between tokens, and not in strings" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source: Source = try .init(arena.allocator(), "src/a.zig",
+        \\// above
+        \\const a = "// no"; // beside
+        \\/// doc
+        \\const b =
+        \\    \\// no
+        \\;
+        \\// last
+    );
+    const expected = [_]?[]const u8{ "above", "beside", null, null, null, null, "last" };
+    try std.testing.expectEqual(expected.len, source.lines.len);
+    for (expected, source.lines) |comment, line| {
+        if (comment) |text| try std.testing.expectEqualStrings(text, line.comment.?) else try std.testing.expectEqual(null, line.comment);
+    }
+    try std.testing.expect(!source.lines[0].has_code and source.lines[1].has_code);
+}
+
+test "a comment explains its line, and the statement below it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source: Source = try .init(arena.allocator(), "src/a.zig",
+        \\fn a() void {
+        \\    // why
+        \\    call(&.{
+        \\        .x = one(.{ .y = 1 }),
+        \\    }) catch unreachable;
+        \\    other() catch unreachable;
+        \\}
+    );
+    var explained: [2]bool = undefined;
+    var count: usize = 0;
+    for (source.tree.tokens.items(.tag), 0..) |tag, i| if (tag == .keyword_unreachable) {
+        explained[count] = source.isExplained(@intCast(i));
+        count += 1;
+    };
+    try std.testing.expectEqual([2]bool{ true, false }, explained);
+}
+
+test "what a file is for follows from its path" {
+    try std.testing.expectEqual(.library, Kind.of("src/gpu.zig"));
+    try std.testing.expectEqual(.app, Kind.of("examples/ui/main.zig"));
+    try std.testing.expectEqual(.app, Kind.of("src/main.zig"));
+    try std.testing.expectEqual(.@"test", Kind.of("tests/gpu.zig"));
+    try std.testing.expectEqual(.build, Kind.of("template/build.zig"));
+}

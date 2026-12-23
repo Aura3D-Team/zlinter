@@ -1,0 +1,14 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  zig:
+    # The standard on its own code, unit tests, and the Windows build.
+    uses: Aura3D-Team/aura3d/.github/workflows/zig.yml@main
+    with:
+      targets: x86_64-windows-gnu
+    secrets: inherit
