@@ -1,4 +1,4 @@
-//! Leaks when something fails halfway, and memory used before or after its life. The parser knows no types, so these
+//! Leaks when something fails halfway, and memory used before it is set. The parser knows no types, so these
 //! go by names: a call to `alloc`, `create`, `dupe`, `init`, `open` or `load` acquires something, unless an arena takes
 //! part in it.
 
@@ -9,7 +9,7 @@ const Token = Ast.TokenIndex;
 const Check = @import("../Check.zig");
 const Source = @import("../Source.zig");
 
-/// Reports leaks, dangling pointers, `undefined` that stays, and builtins that turn off checks.
+/// Reports leaks, `undefined` that stays, and builtins that turn off checks.
 pub fn check(c: Check) Check.Error!void {
     const source = c.source;
     const tree = &source.tree;
@@ -26,7 +26,6 @@ pub fn check(c: Check) Check.Error!void {
             if (canLeak(source, node)) try leakInList(c, init.ast.elements);
         } else switch (tree.nodeTag(node)) {
             .assign => if (canLeak(source, node)) try leakInLoop(c, node),
-            .@"return" => try danglingReturn(c, node),
             .container_field_init, .container_field_align, .container_field => try undefinedField(c, node),
             else => {},
         }
@@ -74,22 +73,6 @@ fn isAcquiring(name: []const u8) bool {
     return false;
 }
 
-/// Where an error leaves the function: `try`, `return error.X`, `return err`.
-fn failureIn(source: *const Source, where: Source.Span) ?Token {
-    for (where.first..where.last + 1) |i| {
-        const token: Token = @intCast(i);
-        switch (source.tree.tokenTag(token)) {
-            .keyword_try => return token,
-            .keyword_return => {
-                if (source.isAt(token + 1, &.{ .keyword_error, .period })) return token;
-                if (source.isAt(token + 1, &.{.identifier}) and std.mem.eql(u8, source.name(token + 1), "err")) return token;
-            },
-            else => {},
-        }
-    }
-    return null;
-}
-
 /// `const x = try acquire()`, then something that may fail before `x` is released or handed over.
 fn leakInBlock(c: Check, statement: Node.Index, rest: []const Node.Index) Check.Error!void {
     const source = c.source;
@@ -112,7 +95,7 @@ fn leakInBlock(c: Check, statement: Node.Index, rest: []const Node.Index) Check.
         switch (tree.nodeTag(next)) {
             .@"defer", .@"errdefer" => if (mentions(source, span, holder)) return,
             else => {
-                if (failureIn(source, span)) |failure| {
+                if (source.failureIn(span)) |failure| {
                     // `catch |err| { release(x); return err; }` did it by hand.
                     const is_released = tree.tokenTag(failure) == .keyword_return and
                         source.findVariable(.{ .first = span.first, .last = failure }, holder) != null;
@@ -136,7 +119,7 @@ fn leakInList(c: Check, items: []const Node.Index) Check.Error!void {
     var acquired: ?Token = null;
     for (items) |item| {
         const span = source.span(item);
-        if (acquired) |first| if (failureIn(source, span)) |failure| return c.report(
+        if (acquired) |first| if (source.failureIn(span)) |failure| return c.report(
             .missing_errdefer,
             failure,
             "what line {d} acquired leaks if this fails: acquire both before, each with its `errdefer`",
@@ -229,49 +212,6 @@ fn isBuiltinArgument(source: *const Source, where: Source.Span, argument: Token)
     return false;
 }
 
-fn danglingReturn(c: Check, node: Node.Index) Check.Error!void {
-    const source = c.source;
-    const value = source.tree.nodeData(node).opt_node.unwrap() orelse return;
-    const function = source.enclosingFunction(source.tree.nodeMainToken(node)) orelse return;
-    try danglingPointer(c, function, value);
-}
-
-fn danglingPointer(c: Check, function: Source.Function, value: Node.Index) Check.Error!void {
-    const source = c.source;
-    const tree = &source.tree;
-    var two: [2]Node.Index = undefined;
-    if (tree.fullStructInit(&two, value)) |init| {
-        for (init.ast.fields) |field| try danglingPointer(c, function, field);
-        return;
-    }
-    const target, const needs_array = if (tree.nodeTag(value) == .address_of)
-        .{ tree.nodeData(value).node, false }
-    else if (tree.fullSlice(value)) |slice| .{ slice.ast.sliced, true } else return;
-    if (tree.nodeTag(target) != .identifier) return;
-
-    const variable = source.name(tree.nodeMainToken(target));
-    for (0..tree.nodes.len) |i| {
-        const node = source.nodeAt(i);
-        const declaration = tree.fullVarDecl(node) orelse continue;
-        const mut_token = declaration.ast.mut_token;
-        // A constant may live in the program itself.
-        if (tree.tokenTag(mut_token) != .keyword_var or declaration.comptime_token != null) continue;
-        if (!std.mem.eql(u8, source.name(mut_token + 1), variable)) continue;
-        const owner = source.enclosingFunction(mut_token) orelse continue;
-        if (owner.span.first != function.span.first) continue;
-        // A slice may be sliced further: only an array lives here.
-        if (needs_array and !isArray(tree, declaration)) continue;
-        return c.report(.dangling_return, tree.firstToken(value), "`{s}` ends with this function, so this points to nothing", .{variable});
-    }
-}
-
-fn isArray(tree: *const Ast, declaration: Ast.full.VarDecl) bool {
-    if (declaration.ast.type_node.unwrap()) |node| return tree.fullArrayType(node) != null;
-    var two: [2]Node.Index = undefined;
-    const init = tree.fullArrayInit(&two, declaration.ast.init_node.unwrap() orelse return false) orelse return false;
-    return tree.fullArrayType(init.ast.type_expr.unwrap() orelse return false) != null;
-}
-
 fn isUndefined(source: *const Source, value: Node.OptionalIndex) bool {
     const node = value.unwrap() orelse return false;
     return source.tree.nodeTag(node) == .identifier and
@@ -295,7 +235,7 @@ fn undefinedUse(c: Check, statements: []const Node.Index) Check.Error!void {
         const token = declaration.ast.mut_token + 1;
         if (!isUndefined(source, declaration.ast.init_node) or source.isTest(token) or source.isExplained(token)) continue;
         // Those are filled one by one, with a count beside them.
-        if (isArray(&source.tree, declaration)) continue;
+        if (source.isArray(declaration)) continue;
         // Several in a row may be filled together.
         const first_use = for (statements[next..]) |later| {
             const other = source.tree.fullVarDecl(later) orelse break later;
@@ -368,19 +308,6 @@ test "a list that acquires twice leaks the first" {
         \\    for (items) |*item| item.* = try gpa.alloc(u8, 4);
         \\}
     , &.{ .{ 4, .missing_errdefer }, .{ 11, .missing_errdefer } });
-}
-
-test "pointers to local variables are not returned" {
-    try Check.expect(check, "src/a.zig",
-        \\fn name(n: u32) []const u8 {
-        \\    var buffer: [16]u8 = @splat(0);
-        \\    var rest: []const u8 = full;
-        \\    if (n == 1) return rest[1..];
-        \\    if (n == 2) return copy(&buffer);
-        \\    if (n == 3) return buffer[0..4];
-        \\    return .{ .text = &buffer };
-        \\}
-    , &.{ .{ 6, .dangling_return }, .{ 7, .dangling_return } });
 }
 
 test "undefined is filled at once, or explained" {

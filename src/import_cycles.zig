@@ -69,11 +69,8 @@ const Walk = struct {
         var imports: std.ArrayList(Import) = .empty;
         for (source.tree.tokens.items(.tag), 0..) |tag, i| {
             const token: std.zig.Ast.TokenIndex = @intCast(i);
-            if (tag != .builtin or !source.isBuiltin(token, "@import") or source.isTest(token)) continue;
-            if (!source.isAt(token + 1, &.{ .l_paren, .string_literal })) continue;
-            const imported = std.mem.trim(u8, source.tree.tokenSlice(token + 2), "\"");
-            const folder = std.fs.path.dirnamePosix(source.path) orelse "";
-            const path = try std.fs.path.resolvePosix(self.arena, &.{ folder, imported });
+            if (tag != .builtin or source.isTest(token)) continue;
+            const path = try source.importAt(self.arena, token) orelse continue;
             const to = self.by_path.get(path) orelse continue; // a package, or generated
             try imports.append(self.arena, .{ .from = index, .to = to, .token = token });
         }
@@ -92,7 +89,7 @@ const Walk = struct {
     fn report(self: *Walk, index: usize, token: std.zig.Ast.TokenIndex, cycle: []const usize) Check.Error!void {
         var names: std.ArrayList(u8) = .empty;
         for (cycle) |file| try names.print(self.arena, "{s} -> ", .{self.sources[file].path});
-        const c: Check = .{ .arena = self.arena, .source = &self.sources[index], .hooks = &.empty, .findings = self.findings };
+        const c: Check = .{ .arena = self.arena, .source = &self.sources[index], .hooks = &.empty, .owners = &.empty, .findings = self.findings };
         const first = self.sources[cycle[0]].path;
         try c.report(.import_cycle, token, "{s}{s}: move what both need into a file of its own", .{ names.items, first });
     }

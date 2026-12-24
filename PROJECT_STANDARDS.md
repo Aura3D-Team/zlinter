@@ -148,7 +148,12 @@ tests/                # integration tests (when added)
 - Every `init` has a matching `deinit`. `init` returns the value, and `deinit` takes `*T` (`deinit_pointer`).
 - Store an allocator in a struct only if the struct needs it after `init`.
 - Use `errdefer` right after each acquisition so a failed `init` cleans up what it already created (`missing_errdefer`). Do not acquire two things in one `.{ ... }`: nothing can release the first when the second fails. Examples and tools may leave this to the end of the program.
-- Never return a pointer to a local variable, or a slice of a local array (`dangling_return`).
+- Never return a pointer to a local variable, a slice of a local array, or what a `defer` frees (`dangling_return`).
+- Do not keep a pointer to a local variable in something that outlives the function (`dangling_store`). `init` returns a copy, so nothing in it may point to itself: with `self.allocator = self.arena.allocator()` it points to where `self` was. Make the allocator when it is needed.
+- The `interface` of a reader or writer finds its file by its own address. Take `&file_writer.interface`, never a copy (`copied_interface`).
+- `deinit` releases every field that owns something (`unreleased_field`). If an arena has it, say so in the field's documentation.
+- Do not use what was freed, nor free it twice (`use_after_free`). An `errdefer` still runs after the code freed the same thing by hand.
+- A list or a map that grows may move its elements. Do not keep a pointer into it meanwhile, nor grow it in a loop over its items (`stale_pointer`): keep the index, or get the pointer again. In `list.items[i] = try self.grow()` the place is found first, so put the value in a constant.
 - Fill an `undefined` variable in the next statement (`undefined_use`). Arrays that a loop fills are fine. A field that defaults to `undefined` needs a comment that says who sets it (`undefined_field`).
 - `@constCast`, `@volatileCast`, `@ptrFromInt` and `@setRuntimeSafety` turn off a check of the compiler. Say in a comment why it holds without it (`unsafe_builtin`).
 - Use an arena allocator for data that shares a single lifetime (per-frame or per-load).

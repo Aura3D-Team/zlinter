@@ -8,6 +8,7 @@ const Check = @import("Check.zig");
 const Rule = @import("rule.zig").Rule;
 const Source = @import("Source.zig");
 const import_cycles = @import("import_cycles.zig");
+const fields = @import("rules/fields.zig");
 const layout = @import("rules/layout.zig");
 
 /// Keeps everything until the end.
@@ -19,6 +20,10 @@ findings: std.ArrayList(Check.Finding) = .empty,
 const checks = [_]*const fn (Check) Check.Error!void{
     @import("rules/errors.zig").check,
     @import("rules/memory.zig").check,
+    @import("rules/freed.zig").check,
+    @import("rules/escapes.zig").check,
+    fields.check,
+    @import("rules/loans.zig").check,
     @import("rules/outside_input.zig").check,
     @import("rules/padding.zig").check,
     @import("rules/design.zig").check,
@@ -35,9 +40,10 @@ pub fn add(self: *Linter, path: []const u8, text: [:0]const u8) Check.Error!void
 /// What is wrong, by file and line. Valid as long as the arena.
 pub fn run(self: *Linter) Check.Error![]const Check.Finding {
     const hooks = try self.findHooks();
+    const owners = try self.findOwners();
     try import_cycles.check(self.arena, self.sources.items, &self.findings);
     for (self.sources.items) |*source| {
-        const c: Check = .{ .arena = self.arena, .source = source, .hooks = &hooks, .findings = &self.findings };
+        const c: Check = .{ .arena = self.arena, .source = source, .hooks = &hooks, .owners = &owners, .findings = &self.findings };
         if (source.tree.errors.len != 0) {
             var message: std.Io.Writer.Allocating = .init(self.arena);
             source.tree.renderError(source.tree.errors[0], &message.writer) catch return error.OutOfMemory;
@@ -91,6 +97,14 @@ fn findHooks(self: *Linter) Check.Error!std.StringHashMapUnmanaged(void) {
         try hooks.put(self.arena, std.mem.trim(u8, source.tree.tokenSlice(@intCast(i + end - 1)), "\""), {});
     };
     return hooks;
+}
+
+fn findOwners(self: *Linter) Check.Error!std.StringHashMapUnmanaged(void) {
+    var owners: std.StringHashMapUnmanaged(void) = .empty;
+    for (self.sources.items) |*source| {
+        if (source.functions.len != 0 and fields.deinitOf(source, source.tree.rootDecls()) != null) try owners.put(self.arena, source.path, {});
+    }
+    return owners;
 }
 
 test "a finding passes with a reason only" {

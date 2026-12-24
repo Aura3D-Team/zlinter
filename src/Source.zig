@@ -177,6 +177,13 @@ pub fn isBuiltin(self: *const Source, token: Token, builtin: []const u8) bool {
     return self.tree.tokenTag(token) == .builtin and std.mem.eql(u8, self.tree.tokenSlice(token), builtin);
 }
 
+/// The file that `@import("name.zig")` at `token` reads, from the root of the package. A package gives its name there.
+pub fn importAt(self: *const Source, arena: std.mem.Allocator, token: Token) std.mem.Allocator.Error!?[]const u8 {
+    if (!self.isBuiltin(token, "@import") or !self.isAt(token + 1, &.{ .l_paren, .string_literal })) return null;
+    const folder = std.fs.path.dirnamePosix(self.path) orelse "";
+    return try std.fs.path.resolvePosix(arena, &.{ folder, std.mem.trim(u8, self.tree.tokenSlice(token + 2), "\"") });
+}
+
 /// The first token in `where` with this tag.
 pub fn find(self: *const Source, where: Span, tag: std.zig.Token.Tag) ?Token {
     for (where.first..where.last + 1) |i| if (self.tree.tokenTag(@intCast(i)) == tag) return @intCast(i);
@@ -187,8 +194,31 @@ pub fn find(self: *const Source, where: Span, tag: std.zig.Token.Tag) ?Token {
 pub fn findVariable(self: *const Source, where: Span, variable: []const u8) ?Token {
     for (where.first..where.last + 1) |i| {
         const token: Token = @intCast(i);
-        if (self.tree.tokenTag(token) != .identifier or !std.mem.eql(u8, self.name(token), variable)) continue;
-        if (token == 0 or self.tree.tokenTag(token - 1) != .period) return token;
+        if (self.isVariable(token, variable)) return token;
+    }
+    return null;
+}
+
+/// Whether `token` is this variable, not a field, a member or a label of the same name.
+pub fn isVariable(self: *const Source, token: Token, variable: []const u8) bool {
+    if (self.tree.tokenTag(token) != .identifier or !std.mem.eql(u8, self.name(token), variable)) return false;
+    if (token == 0) return true;
+    const is_label = token > 1 and (self.isAt(token - 2, &.{ .keyword_break, .colon }) or self.isAt(token - 2, &.{ .keyword_continue, .colon }));
+    return self.tree.tokenTag(token - 1) != .period and !is_label;
+}
+
+/// Where an error leaves the function: `try`, `return error.X`, `return err`.
+pub fn failureIn(self: *const Source, where: Span) ?Token {
+    for (where.first..where.last + 1) |i| {
+        const token: Token = @intCast(i);
+        switch (self.tree.tokenTag(token)) {
+            .keyword_try => return token,
+            .keyword_return => {
+                if (self.isAt(token + 1, &.{ .keyword_error, .period })) return token;
+                if (self.isAt(token + 1, &.{.identifier}) and std.mem.eql(u8, self.name(token + 1), "err")) return token;
+            },
+            else => {},
+        }
     }
     return null;
 }
@@ -254,6 +284,14 @@ fn hasReasonAbove(self: *const Source, line: usize) bool {
 fn isReason(line: Line) bool {
     const comment = line.comment orelse return false;
     return comment.len != 0 and !std.mem.startsWith(u8, comment, "lint:");
+}
+
+/// Whether a variable is an array, as far as its declaration says.
+pub fn isArray(self: *const Source, declaration: Ast.full.VarDecl) bool {
+    if (declaration.ast.type_node.unwrap()) |node| return self.tree.fullArrayType(node) != null;
+    var two: [2]Node.Index = undefined;
+    const init_array = self.tree.fullArrayInit(&two, declaration.ast.init_node.unwrap() orelse return false) orelse return false;
+    return self.tree.fullArrayType(init_array.ast.type_expr.unwrap() orelse return false) != null;
 }
 
 /// The error set of a function is not empty: it may fail.

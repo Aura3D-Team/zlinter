@@ -89,7 +89,7 @@ fn typeLayout(source: *const Source, node: Node.Index, depth: usize) ?Layout {
     }
     var buffer: [2]Node.Index = undefined;
     const container = tree.fullContainerDecl(&buffer, node) orelse return null;
-    // `enum(u32)` and `packed struct(u32)` are what they are made of.
+    // `enum(u32)` and `packed struct(u32)`, which is `bitpack` from Zig 0.18 on, are what they are made of.
     if (container.ast.arg.unwrap()) |backing| return typeLayout(source, backing, depth + 1);
     const is_union = isExtern(tree, container, .keyword_union);
     if (!is_union and !isExtern(tree, container, .keyword_struct)) return null;
@@ -160,7 +160,7 @@ test "a struct that names all its bytes is fine" {
         \\const Lights = extern struct {
         \\    all: [max]Light,
         \\    detail: extern union { color: [4]f16, id: u64 },
-        \\    flags: packed struct(u32) { a: u24 = 0, b: u8 = 0 },
+        \\    kind: Kind,
         \\    count: u32,
         \\    next: ?*Lights,
         \\};

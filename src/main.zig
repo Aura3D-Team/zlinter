@@ -46,8 +46,8 @@ pub fn main(init: std.process.Init) !u8 {
     var linter: Linter = .{ .arena = arena };
     var folder = try std.Io.Dir.cwd().openDir(io, arguments.folder, .{ .iterate = true });
     defer folder.close(io);
+    // No `deinit`: the program ends after it, and what that takes is not the same in every version of Zig.
     var walker = try folder.walkSelectively(arena);
-    defer walker.deinit();
     while (try walker.next(io)) |entry| {
         if (entry.kind == .directory) {
             if (isSource(entry.basename)) try walker.enter(io, entry);

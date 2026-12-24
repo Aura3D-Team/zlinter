@@ -10,6 +10,8 @@ arena: std.mem.Allocator,
 source: *const Source,
 /// Names some file looks for with `@hasDecl`: functions like that follow an interface documented there.
 hooks: *const std.StringHashMapUnmanaged(void),
+/// The files that are a type with a `deinit`.
+owners: *const std.StringHashMapUnmanaged(void),
 findings: *std.ArrayList(Finding),
 
 pub const Error = std.mem.Allocator.Error;
@@ -56,7 +58,7 @@ pub fn expect(
     const source: Source = try .init(arena.allocator(), path, text);
     try std.testing.expectEqual(0, source.tree.errors.len);
     var findings: std.ArrayList(Finding) = .empty;
-    try check(.{ .arena = arena.allocator(), .source = &source, .hooks = &.empty, .findings = &findings });
+    try check(.{ .arena = arena.allocator(), .source = &source, .hooks = &.empty, .owners = &.empty, .findings = &findings });
     std.mem.sort(Finding, findings.items, {}, Finding.isBefore);
 
     // lint: allow(debug_print) only tests call this

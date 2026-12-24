@@ -19,7 +19,12 @@ src/Clip.zig:67:58: error: this size can overflow, and what is allocated is then
 | Bugs and vulnerabilities | |
 |---|---|
 | `missing_errdefer` | something acquired that leaks when a later step fails |
-| `dangling_return` | a pointer to a local variable, returned |
+| `dangling_return` | a pointer to a local variable, or to what a `defer` frees, returned. Also a struct that points into itself: it moves |
+| `use_after_free` | memory used after it was freed, or freed twice |
+| `stale_pointer` | a pointer into a list or map that grew since, and so may have moved |
+| `dangling_store` | a pointer to a local variable, kept where it outlives the function |
+| `copied_interface` | a copy of the `interface` of a reader or writer, which only works where it is |
+| `unreleased_field` | a list, map or other owner that `deinit` forgets |
 | `unchecked_cast`, `unchecked_size` | numbers from a file that could make a cast illegal or an allocation too small |
 | `ignored_error` | `catch {}` without a reason |
 | `undocumented_panic` | `unreachable` or `@panic` without a reason |
@@ -45,11 +50,11 @@ src/Clip.zig:67:58: error: this size can overflow, and what is allocated is then
 
 ## Use it
 
-In `build.zig.zon`, lazy, so that only the developers of the package download it:
-
-```zig
-.zlinter = .{ .path = "../zlinter", .lazy = true },
+```sh
+zig fetch --save git+https://github.com/Aura3D-Team/zlinter
 ```
+
+In `build.zig.zon`, add `.lazy = true` to the entry this writes, so that only the developers of the package download it.
 
 At the end of `build` in `build.zig`:
 
@@ -92,19 +97,35 @@ src/widgets/TextField.zig:56:22: in init
 
 It reports what leaks, what crashes, and errors other than `OutOfMemory`: those tell the user that a good file is broken. It stops at a crash, so the tests after it come once that is fixed. It sees what the tests reach and what comes from `std.testing.allocator`: not the malloc of C code, nor objects of the GPU.
 
+## Pointers that go stale
+
+The compiler accepts this, and it writes to freed memory:
+
+```zig
+self.nodes.items[0].child = try self.addNode(); // finds the place, then the list grows and moves
+```
+
+`stale_pointer` follows a pointer into a list or a map (`&list.items[i]`, `map.getPtr`, `getOrPut`, an iterator, a `for` over the items) until something may move the elements, through branches, loops and the methods of the same file. It is the part of Rust's borrow checker that needs no types. A pointer that is kept in a field, passed to another file or reached under a second name is not followed.
+
 ## What the linter cannot see
 
 The parser knows how code is written, not what its types are. So `missing_errdefer` goes by names such as `alloc`, `create` and `init`, and `unchecked_cast` cannot tell that a value is small. A clean run does not prove that nothing leaks or overflows: `test-leaks` and the validation layers still have to.
 
 ## Build
 
-Needs Zig 0.17.1.
+Works with Zig 0.17 and with the coming 0.18: whichever builds it reads the code, so it follows the language of that version. Built with a newer Zig, it lists what the code has to change before moving there:
+
+```
+src/event.zig:61:23: error: expected 'bitpack', found 'packed' [syntax]
+```
+
+Every night CI builds it with the latest Zig, to find out early what a new version breaks.
 
 | Command | |
 |---|---|
 | `zig build` | the program, in `zig-out/bin` |
 | `zig build run -- ../zui` | check a folder |
-| `zig build test` | unit tests: each rule on code that breaks it and code that does not |
+| `zig build test` | unit tests: rules on code that breaks them and code that does not |
 | `zig build test-leaks` | the same, with each allocation failing in turn |
 | `zig build lint` | check this repository with itself |
 
@@ -115,6 +136,7 @@ src/
   main.zig            # the command line: finds the files, prints the findings
   Linter.zig          # runs every check over every file
   Source.zig          # one parsed file: comments, functions, tests, what encloses a token
+  Path.zig            # a variable or a field of one, by name
   Check.zig           # what a check gets, and how it reports
   Allow.zig           # `lint: allow` comments
   rule.zig            # the names of the rules
