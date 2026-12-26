@@ -7,8 +7,8 @@ on:
 
 jobs:
   zig:
-    # The standard on its own code, unit tests, and the Windows build.
+    # The standard on its own code, the tests on Linux and Windows, and the macOS build.
     uses: Aura3D-Team/aura3d/.github/workflows/zig.yml@main
     with:
-      targets: x86_64-windows-gnu
+      targets: x86_64-windows-gnu aarch64-macos
     secrets: inherit
