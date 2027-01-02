@@ -21,6 +21,9 @@ pub fn check(c: Check) Check.Error!void {
     const source = c.source;
     const tree = &source.tree;
     for (0..tree.nodes.len) |i| {
+        const node = source.nodeAt(i);
+        if (tree.fullWhile(node)) |loop| try freedInLoop(c, node, loop.ast.then_expr);
+        if (tree.fullFor(node)) |loop| try freedInLoop(c, node, loop.ast.then_expr);
         var two: [2]Node.Index = undefined;
         const block = source.nodeAt(i);
         const statements = tree.blockStatements(&two, block) orelse continue;
@@ -35,6 +38,44 @@ pub fn check(c: Check) Check.Error!void {
                 },
             }
         }
+    }
+}
+
+/// The next turn starts with what this one freed.
+fn freedInLoop(c: Check, loop: Node.Index, body: Node.Index) Check.Error!void {
+    const source = c.source;
+    const tree = &source.tree;
+    var two: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&two, body) orelse &.{body};
+    const inside = source.span(body);
+    // Another one each turn: what the loop gives, and what its `: (...)` sets.
+    const head: Source.Span = .{ .first = tree.firstToken(loop), .last = inside.first - 1 };
+    for (statements, 1..) |statement, next| {
+        const release = try releasedBy(c, statement) orelse continue;
+        const is_new = for (head.first..head.last + 1) |i| {
+            const token: Token = @intCast(i);
+            if (isRenewed(source, release, token)) break true;
+            const is_payload = tree.tokenTag(token -| 1) == .pipe or tree.tokenTag(token -| 1) == .asterisk or tree.tokenTag(token -| 1) == .comma;
+            if (is_payload and source.isVariable(token, release.path.root) and !source.isAt(token + 1, &.{.period})) break true;
+        } else for (inside.first..release.token) |i| {
+            const token: Token = @intCast(i);
+            if (source.isAt(token, &.{ .keyword_const, .identifier }) or source.isAt(token, &.{ .keyword_var, .identifier }))
+                if (std.mem.eql(u8, source.name(token + 1), release.path.root)) break true;
+            if (isRenewed(source, release, token)) break true;
+        } else false;
+        if (is_new) continue;
+        const ends = for (statements[next..]) |later| {
+            switch (tree.nodeTag(later)) {
+                .@"return", .@"break", .unreachable_literal => break true,
+                else => {},
+            }
+            const span = source.span(later);
+            const is_renewed = for (span.first..span.last + 1) |i| {
+                if (isRenewed(source, release, @intCast(i))) break true;
+            } else false;
+            if (is_renewed) break true;
+        } else false;
+        if (!ends) try usedAfter(c, release, .{ .first = inside.first, .last = tree.lastToken(statement) });
     }
 }
 
@@ -75,7 +116,13 @@ fn usedAfter(c: Check, release: Release, rest: Source.Span) Check.Error!void {
 fn isBesideMemory(source: *const Source, release: Release, first: Token, last: Token) bool {
     const tree = &source.tree;
     if (source.isAt(last + 1, &.{ .period, .identifier }) and std.mem.eql(u8, source.name(last + 2), "len")) return true;
-    for ([_]Token{ first - 1, last + 1 }) |token| switch (tree.tokenTag(token)) {
+    const goes_on = switch (tree.tokenTag(last + 1)) {
+        .equal_equal, .bang_equal => return true,
+        // `4 == x[0]` reads what is there, `a == x` does not.
+        .l_bracket, .period, .period_asterisk, .l_paren => true,
+        else => false,
+    };
+    if (!goes_on) switch (tree.tokenTag(first - 1)) {
         .equal_equal, .bang_equal => return true,
         else => {},
     };
@@ -154,4 +201,50 @@ fn leaves(c: Check, release: Release, value: Node.Index) Check.Error!void {
         "the `defer` on line {d} frees this before the caller gets it",
         .{source.lineOf(release.token) + 1},
     );
+}
+
+test "what was freed is not used, in the same turn of a loop or the next" {
+    try Check.expect(check, "src/a.zig",
+        \\fn read(gpa: Allocator, x: []u8) u8 {
+        \\    gpa.free(x);
+        \\    if (4 == x[0]) return 1;
+        \\    return 0;
+        \\}
+        \\fn beside(gpa: Allocator, x: []u8, y: []u8) usize {
+        \\    gpa.free(x);
+        \\    return x.len;
+        \\}
+        \\fn twice(gpa: Allocator, x: []u8) void {
+        \\    defer gpa.free(x);
+        \\    gpa.free(x);
+        \\}
+        \\fn loop(gpa: Allocator, x: []u8) void {
+        \\    while (isOpen()) {
+        \\        use(x);
+        \\        gpa.free(x);
+        \\    }
+        \\}
+        \\fn list(gpa: Allocator, first: *Node, all: []*Node) void {
+        \\    for (all) |node| gpa.destroy(node);
+        \\    for (all) |node| {
+        \\        node.close();
+        \\        gpa.destroy(node);
+        \\    }
+        \\    var node = first;
+        \\    while (isOpen()) {
+        \\        const next = node.next;
+        \\        gpa.destroy(node);
+        \\        node = next;
+        \\    }
+        \\    while (isOpen()) {
+        \\        gpa.destroy(first);
+        \\        break;
+        \\    }
+        \\}
+        \\fn items(gpa: Allocator) ![]u8 {
+        \\    var made: std.ArrayList(u8) = .empty;
+        \\    defer made.deinit(gpa);
+        \\    return made.items;
+        \\}
+    , &.{ .{ 3, .use_after_free }, .{ 12, .use_after_free }, .{ 16, .use_after_free }, .{ 40, .dangling_return } });
 }
