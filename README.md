@@ -51,7 +51,7 @@ src/Clip.zig:67:58: error: this size can overflow, and what is allocated is then
 ## Use it
 
 ```sh
-zig fetch --save git+https://github.com/Aura3D-Team/zlinter
+zig fetch --save 'git+https://github.com/Aura3D-Team/zlinter?ref=v1.0.0'
 ```
 
 In `build.zig.zon`, add `.lazy = true` to the entry this writes, so that only the developers of the package download it.
@@ -106,7 +106,7 @@ The parser knows how code is written, not what its types are. So `missing_errdef
 
 ## Build
 
-Works with Zig 0.17 and with the coming 0.18: whichever builds it reads the code, so it follows the language of that version. Built with a newer Zig, it lists what the code has to change before moving there:
+Works with Zig 0.17.1 and with the coming 0.18: whichever builds it reads the code, so it follows the language of that version. Built with a newer Zig, it lists what the code has to change before moving there:
 
 ```
 src/event.zig:61:23: error: expected 'bitpack', found 'packed' [syntax]
@@ -139,4 +139,4 @@ tools/
   leak_runner.zig     # the test runner of `test-leaks`
 ```
 
-Licensed under [Apache-2.0](LICENSE).
+Copyright 2026 ArthurRL. Licensed under [Apache-2.0](LICENSE). No code of others is in it.
