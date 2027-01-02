@@ -8,20 +8,30 @@ const Source = @import("../Source.zig");
 /// Reports public declarations without a doc comment, and open work without an owner.
 pub fn check(c: Check) Check.Error!void {
     if (c.source.kind == .library) try documentedAll(c, c.source.tree.rootDecls());
-    for (c.source.lines, 1..) |line, number| {
-        const comment = line.comment orelse continue;
-        const is_owned = std.mem.startsWith(u8, comment, "TODO(") and std.mem.find(u8, comment, "):") != null;
-        const is_open = for ([_][]const u8{ "TODO", "FIXME", "XXX" }) |mark| {
-            if (std.mem.startsWith(u8, comment, mark)) break true;
-        } else false;
-        if (is_open and !is_owned) try c.findings.append(c.arena, .{
-            .path = c.source.path,
-            .line = number,
-            .column = 1,
-            .rule = .todo_owner,
-            .message = "write `TODO(name): reason`, so that somebody does it",
-        });
-    }
+    for (c.source.lines, 1..) |line, number| if (line.comment) |comment| try openWork(c, comment, number);
+    for (c.source.tree.tokens.items(.tag), 0..) |tag, i| switch (tag) {
+        .doc_comment, .container_doc_comment => {
+            const token: std.zig.Ast.TokenIndex = @intCast(i);
+            try openWork(c, c.source.tree.tokenSlice(token)["///".len..], c.source.lineOf(token) + 1);
+        },
+        else => {},
+    };
+}
+
+fn openWork(c: Check, text: []const u8, line: usize) Check.Error!void {
+    const comment = std.mem.trim(u8, text, " \t\r");
+    const is_owned = std.mem.startsWith(u8, comment, "TODO(") and std.mem.find(u8, comment, "):") != null;
+    const is_open = for ([_][]const u8{ "TODO", "FIXME", "XXX" }) |mark| {
+        // `XXXL` is a size.
+        if (std.mem.startsWith(u8, comment, mark) and (comment.len == mark.len or !std.ascii.isAlphanumeric(comment[mark.len]))) break true;
+    } else false;
+    if (is_open and !is_owned) try c.findings.append(c.arena, .{
+        .path = c.source.path,
+        .line = line,
+        .column = 1,
+        .rule = .todo_owner,
+        .message = "write `TODO(name): reason`, so that somebody does it",
+    });
 }
 
 /// A comment covers the constants right below its own too, up to an empty line:
@@ -91,8 +101,7 @@ fn documentedMembers(c: Check, container: Node.Index) Check.Error!void {
 
 /// Everyone knows what `init` does. The rest implement an interface, which has the documentation.
 fn isKnown(c: Check, name: []const u8) bool {
-    for ([_][]const u8{ "init", "deinit", "format" }) |known| if (std.mem.eql(u8, name, known)) return true;
-    return c.hooks.contains(name);
+    return Source.isOneOf(name, &.{ "init", "deinit", "format" }) or c.hooks.contains(name);
 }
 
 fn report(c: Check, token: std.zig.Ast.TokenIndex) Check.Error!void {
@@ -130,5 +139,8 @@ test "open work has an owner" {
         \\// TODO: later
         \\// TODO(ana): when the driver is fixed
         \\// Not a TODO
-    , &.{.{ 1, .todo_owner }});
+        \\// XXXL shirts
+        \\/// TODO: document
+        \\const a = 1;
+    , &.{ .{ 1, .todo_owner }, .{ 5, .todo_owner } });
 }
