@@ -19,8 +19,11 @@ pub fn check(c: Check) Check.Error!void {
                 if (source.isExplained(token) or source.isExplained(body + 1)) continue;
                 try c.report(.ignored_error, token, "this error is dropped: handle it, or say in a comment why nothing can be done", .{});
             },
-            .keyword_unreachable, .builtin => {
+            .keyword_unreachable, .builtin, .identifier => {
                 if (tag == .builtin and !source.isBuiltin(token, "@panic")) continue;
+                // `std.debug.panic`, called.
+                if (tag == .identifier and !(source.isAt(token -| 2, &.{ .identifier, .period, .identifier, .l_paren }) and
+                    std.mem.eql(u8, source.name(token), "panic") and std.mem.eql(u8, source.name(token -| 2), "debug"))) continue;
                 // The compiler proves that one.
                 if (token > 0 and source.tree.tokenTag(token - 1) == .keyword_comptime) continue;
                 if (source.kind == .build or source.isTest(token) or source.isExplained(token)) continue;
@@ -59,11 +62,12 @@ test "panics need a reason" {
         \\        2 => comptime unreachable,
         \\        // `init` refuses it
         \\        3 => @panic("three"),
+        \\        4 => std.debug.panic("{d}", .{x}),
         \\        else => @panic("more"),
         \\    };
         \\}
         \\test {
         \\    unreachable;
         \\}
-    , &.{ .{ 3, .undocumented_panic }, .{ 8, .undocumented_panic } });
+    , &.{ .{ 3, .undocumented_panic }, .{ 8, .undocumented_panic }, .{ 9, .undocumented_panic } });
 }
