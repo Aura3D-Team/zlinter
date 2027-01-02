@@ -94,10 +94,19 @@ fn copied(c: Check, value: Node.Index) Check.Error!void {
 
 const Local = struct { name: []const u8, at: Token };
 
+/// What writes into its first argument and returns a part of it.
+const printing = [_][]const u8{ "bufPrint", "bufPrintSentinel", "bufPrintZ" };
+
 /// The local variable that `value` points to, or a field of one.
 fn localBehind(c: Check, value: Node.Index) Check.Error!?Local {
     const source = c.source;
     const tree = &source.tree;
+    switch (tree.nodeTag(value)) {
+        .@"try" => return localBehind(c, tree.nodeData(value).node),
+        .@"catch", .@"orelse" => return localBehind(c, tree.nodeData(value).node_and_node[0]),
+        .grouped_expression => return localBehind(c, tree.nodeData(value).node_and_token[0]),
+        else => {},
+    }
     var two: [2]Node.Index = undefined;
     if (tree.fullStructInit(&two, value)) |init| {
         for (init.ast.fields) |field| if (try localBehind(c, field)) |local| return local;
@@ -109,6 +118,9 @@ fn localBehind(c: Check, value: Node.Index) Check.Error!?Local {
     else if (tree.fullSlice(value)) |slice|
         .{ slice.ast.sliced, true }
     else if (tree.fullCall(&one, value)) |call| allocator: {
+        const callee = tree.lastToken(call.ast.fn_expr);
+        if (tree.tokenTag(callee) == .identifier and Source.isOneOf(source.name(callee), &printing) and call.ast.params.len != 0)
+            return localBehind(c, call.ast.params[0]);
         // An allocator is a pointer to what makes it.
         if (tree.nodeTag(call.ast.fn_expr) != .field_access or call.ast.params.len != 0) return null;
         const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
@@ -118,15 +130,44 @@ fn localBehind(c: Check, value: Node.Index) Check.Error!?Local {
 
     const path = try Path.of(c.arena, source, target) orelse return null;
     const first = tree.firstToken(target);
-    const variable = localVariable(source, first) orelse return null;
-    // A constant may live in the program itself.
-    if (tree.tokenTag(variable.ast.mut_token) != .keyword_var or variable.comptime_token != null) return null;
+    const is_address = tree.nodeTag(value) == .address_of and path.fields.len == 0;
+    const variable = localVariable(source, first) orelse {
+        // `&parameter`. What a field of one points to may live on.
+        return if (is_address and isParameter(source, first)) .{ .name = path.root, .at = tree.firstToken(value) } else null;
+    };
+    if (variable.comptime_token != null) return null;
+    // A constant may live in the program itself, unless a call made it.
+    if (tree.tokenTag(variable.ast.mut_token) == .keyword_const and !(is_address and isMadeByCall(source, variable))) return null;
     // A slice may be sliced further: only an array lives here.
     if (is_slice and (path.fields.len != 0 or !source.isArray(variable))) return null;
     // Behind a pointer the fields are elsewhere.
-    const is_whole = tree.nodeTag(value) == .address_of and path.fields.len == 0;
-    if (!is_whole and isPointer(source, variable)) return null;
+    if (!is_address and isPointer(source, variable)) return null;
     return .{ .name = path.root, .at = tree.firstToken(value) };
+}
+
+fn isParameter(source: *const Source, token: Token) bool {
+    const function = source.enclosingFunction(token) orelse return false;
+    var parameters = function.proto.iterate(&source.tree);
+    while (parameters.next()) |parameter| {
+        if (parameter.comptime_noalias != null) continue;
+        if (source.isVariable(token, source.name(parameter.name_token orelse continue))) return true;
+    }
+    return false;
+}
+
+/// `const x = make();`. A type that a function returns starts with a capital.
+fn isMadeByCall(source: *const Source, declaration: Ast.full.VarDecl) bool {
+    const tree = &source.tree;
+    var node = declaration.ast.init_node.unwrap() orelse return false;
+    while (true) node = switch (tree.nodeTag(node)) {
+        .@"try" => tree.nodeData(node).node,
+        .@"catch", .@"orelse" => tree.nodeData(node).node_and_node[0],
+        else => break,
+    };
+    var one: [1]Node.Index = undefined;
+    const call = tree.fullCall(&one, node) orelse return false;
+    const callee = tree.lastToken(call.ast.fn_expr);
+    return tree.tokenTag(callee) == .identifier and std.ascii.isLower(source.name(callee)[0]);
 }
 
 fn isPointer(source: *const Source, declaration: Ast.full.VarDecl) bool {
@@ -177,4 +218,56 @@ test "pointers to local variables are not returned" {
         \\    return .{ .text = &buffer };
         \\}
     , &.{ .{ 6, .dangling_return }, .{ 7, .dangling_return } });
+}
+
+test "nor what was printed into them, nor parameters, nor constants made by a call" {
+    try Check.expect(check, "src/a.zig",
+        \\fn a(n: u32) []const u8 {
+        \\    var buffer: [16]u8 = @splat(0);
+        \\    return std.fmt.bufPrint(&buffer, "{d}", .{n}) catch "";
+        \\}
+        \\fn b(size: Size) *const Size {
+        \\    return &size;
+        \\}
+        \\fn c(self: *Window) *Size {
+        \\    return &self.size;
+        \\}
+        \\fn d() *const u32 {
+        \\    const x = runtime();
+        \\    return &x;
+        \\}
+        \\fn e() *const u32 {
+        \\    const x: u32 = 3;
+        \\    return &x;
+        \\}
+    , &.{ .{ 3, .dangling_return }, .{ 6, .dangling_return }, .{ 13, .dangling_return } });
+}
+
+test "a pointer to a local variable is not kept" {
+    try Check.expect(check, "src/a.zig",
+        \\fn open(self: *Window) void {
+        \\    var buffer: [16]u8 = @splat(0);
+        \\    self.name = &buffer;
+        \\}
+        \\fn lent(self: *Window) void {
+        \\    var buffer: [16]u8 = @splat(0);
+        \\    self.name = &buffer;
+        \\    self.draw();
+        \\    self.name = "";
+        \\}
+        \\fn inside() void {
+        \\    var buffer: [16]u8 = @splat(0);
+        \\    var window: Window = .{};
+        \\    window.name = &buffer;
+        \\}
+    , &.{.{ 3, .dangling_store }});
+}
+
+test "an interface stays where it is" {
+    try Check.expect(check, "src/a.zig",
+        \\fn write(file: *File.Writer) void {
+        \\    const out = &file.interface;
+        \\    const copy = file.interface;
+        \\}
+    , &.{.{ 3, .copied_interface }});
 }
