@@ -51,7 +51,7 @@ Zig uses three cases. The case tells the reader what the thing *is* before they 
 - **Single-letter names** are acceptable only for tiny scopes (`i`, `x`, `y`) or for `comptime T: type`.
 - **Unused or private names** are not prefixed with an underscore. To discard a value, assign it to `_`.
 
-Checked by `naming` and `file_name`. Where the code does not show whether something is a type, both cases pass.
+Checked by `naming` and `file_name`. Where the code does not show whether something is a type, both cases pass. A field or parameter that holds a function may be named like one: it is called like one.
 
 #### Quick example
 

@@ -3,6 +3,7 @@
 const std = @import("std");
 const Token = std.zig.Ast.TokenIndex;
 const Check = @import("../Check.zig");
+const Case = @import("naming.zig").Case;
 
 /// Reports a wrong file name, late imports, public code below tests, and formatting.
 pub fn check(c: Check) Check.Error!void {
@@ -60,9 +61,9 @@ fn fileName(c: Check) Check.Error!void {
     const has_fields = for (source.tree.rootDecls()) |node| {
         if (source.tree.fullContainerField(node) != null) break true;
     } else false;
-    const is_pascal = std.ascii.isUpper(std.fs.path.basenamePosix(source.path)[0]);
-    if (has_fields and !is_pascal) try c.report(.file_name, 0, "a file with fields is a type: name it in PascalCase", .{});
-    if (!has_fields and is_pascal) try c.report(.file_name, 0, "a file without fields is a namespace: name it in snake_case", .{});
+    const case = Case.of(std.fs.path.stem(std.fs.path.basenamePosix(source.path)));
+    if (has_fields and case != .pascal) try c.report(.file_name, 0, "a file with fields is a type: name it in PascalCase", .{});
+    if (!has_fields and case != .snake) try c.report(.file_name, 0, "a file without fields is a namespace: name it in snake_case", .{});
 }
 
 test "imports first, tests last" {
@@ -89,6 +90,7 @@ test "the name of a file tells whether it is a type" {
     try Check.expect(check, "src/Window.zig", "handle: u32,\n", &.{});
     try Check.expect(check, "src/window.zig", "handle: u32,\n", &.{.{ 1, .file_name }});
     try Check.expect(check, "src/Math.zig", "const pi = 3;\n", &.{.{ 1, .file_name }});
+    try Check.expect(check, "src/myFile.zig", "const pi = 3;\n", &.{.{ 1, .file_name }});
 }
 
 test "formatting is that of zig fmt" {

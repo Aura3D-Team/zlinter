@@ -8,12 +8,16 @@ const Token = Ast.TokenIndex;
 const Check = @import("../Check.zig");
 const Source = @import("../Source.zig");
 
-const Case = enum {
+/// How words make a name.
+pub const Case = enum {
     pascal,
     camel,
     snake,
 
-    fn of(name: []const u8) ?Case {
+    /// Null for none of them.
+    pub fn of(name: []const u8) ?Case {
+        // Private things need no mark: what is not `pub` is private.
+        if (name.len == 0 or name[0] == '_') return null;
         // An acronym is a word: `HttpClient`.
         var capitals: usize = 0;
         for (name) |byte| {
@@ -54,20 +58,20 @@ pub fn check(c: Check) Check.Error!void {
         var two: [2]Node.Index = undefined;
         if (tree.fullVarDecl(node)) |declaration| {
             if (declaration.extern_export_token != null) continue;
-            const case = caseOfValue(source, declaration.ast.init_node) orelse
-                if (declaration.ast.type_node != .none) Case.snake else null;
+            const case: ?Case = if (isTypeKeyword(source, declaration.ast.type_node))
+                .pascal
+            else
+                caseOfValue(source, declaration.ast.init_node) orelse if (declaration.ast.type_node != .none) .snake else null;
             const token = declaration.ast.mut_token + 1;
             if (case) |expected| {
                 try expectCase(c, token, expected, "a constant or variable");
-            } else if (Case.of(source.name(token)) == null) {
+            } else if (!isFromElsewhere(source, token) and Case.of(source.name(token)) == null) {
                 try c.report(.naming, token, "`{s}` is in no case of the standard: types are PascalCase, values snake_case", .{source.name(token)});
             }
         } else if (tree.fullContainerField(node)) |field| {
             if (field.ast.tuple_like or tree.tokenTag(field.ast.main_token) != .identifier) continue;
             // A pointer to a function is called like one.
-            const type_node = field.ast.type_expr.unwrap();
-            const is_function = type_node != null and source.find(source.span(type_node.?), .keyword_fn) != null;
-            if (is_function and Case.fits(source.name(field.ast.main_token), .camel)) continue;
+            if (isCalled(source, field.ast.type_expr) and Case.fits(source.name(field.ast.main_token), .camel)) continue;
             const case: Case = if (isTypeKeyword(source, field.ast.type_expr)) .pascal else .snake;
             try expectCase(c, field.ast.main_token, case, "a field");
         } else if (tree.fullContainerDecl(&two, node)) |container| {
@@ -77,10 +81,25 @@ pub fn check(c: Check) Check.Error!void {
                 const value = tree.fullContainerField(member) orelse continue;
                 if (value.ast.tuple_like) try expectCase(c, value.ast.main_token, .snake, "a value of an enum");
             }
+        } else if (tree.fullFor(node)) |loop| {
+            try payload(c, loop.payload_token);
+        } else if (tree.fullIf(node)) |branch| {
+            if (branch.payload_token) |token| try payload(c, token);
+        } else if (tree.fullWhile(node)) |loop| {
+            if (loop.payload_token) |token| try payload(c, token);
         } else if (tree.nodeTag(node) == .error_set_decl) {
             const open, const close = tree.nodeData(node).token_and_token;
             for (open..close) |token| if (tree.tokenTag(@intCast(token)) == .identifier)
                 try expectCase(c, @intCast(token), .pascal, "an error");
+        }
+    }
+    for (tree.tokens.items(.tag), 0..) |tag, i| {
+        const token: Token = @intCast(i);
+        switch (tag) {
+            .keyword_catch, .keyword_else, .equal_angle_bracket_right => if (source.isAt(token + 1, &.{.pipe})) try payload(c, token + 2),
+            .identifier => if (source.isAt(token + 1, &.{.colon}) and isLabeled(tree.tokenTag(token + 2)))
+                try expectCase(c, token, .snake, "a label"),
+            else => {},
         }
     }
     // Those without a body are declared by C.
@@ -95,19 +114,48 @@ pub fn check(c: Check) Check.Error!void {
         var parameters = function.proto.iterate(tree);
         while (parameters.next()) |parameter| {
             const token = parameter.name_token orelse continue;
-            // It may be a type.
+            // It may be a type, or a function.
             const type_node = parameter.type_expr orelse continue;
+            if (isCalled(source, type_node.toOptional()) and Case.fits(source.name(token), .camel)) continue;
             try expectCase(c, token, if (isTypeKeyword(source, type_node.toOptional())) .pascal else .snake, "a parameter");
         }
     }
 }
 
+/// What is between `|` and `|`, from `first` on.
+fn payload(c: Check, first: Token) Check.Error!void {
+    var token = first;
+    while (true) : (token += 1) switch (c.source.tree.tokenTag(token)) {
+        // A capital is fine where it may be a type, as in `inline for`.
+        .identifier => if (Case.of(c.source.name(token)) != .pascal) try expectCase(c, token, .snake, "what a statement captures"),
+        .asterisk, .comma => {},
+        else => return,
+    };
+}
+
+/// `name: {` or `name: while`.
+fn isLabeled(next: std.zig.Token.Tag) bool {
+    return switch (next) {
+        .l_brace, .keyword_for, .keyword_inline, .keyword_while => true,
+        else => false,
+    };
+}
+
+/// `@"..."`, which is no name of ours.
+fn isFromElsewhere(source: *const Source, token: Token) bool {
+    return std.mem.startsWith(u8, source.tree.tokenSlice(token), "@");
+}
+
 fn expectCase(c: Check, token: Token, expected: Case, what: []const u8) Check.Error!void {
-    // `@"..."` is a name from elsewhere.
-    if (std.mem.startsWith(u8, c.source.tree.tokenSlice(token), "@")) return;
+    if (isFromElsewhere(c.source, token)) return;
     const name = c.source.name(token);
     if (std.mem.eql(u8, name, "_") or Case.fits(name, expected)) return;
     try c.report(.naming, token, "`{s}` is {s}: write it in {s}", .{ name, what, expected.label() });
+}
+
+/// Whether the type is a function, or a pointer to one.
+fn isCalled(source: *const Source, type_node: Node.OptionalIndex) bool {
+    return source.find(source.span(type_node.unwrap() orelse return false), .keyword_fn) != null;
 }
 
 fn isTypeKeyword(source: *const Source, node: Node.OptionalIndex) bool {
@@ -157,7 +205,26 @@ test "each name in its case" {
         \\fn close() void {}
         \\const @"ODD_name" = 1;
         \\const Table = struct { readAll: *const fn () void, count: u32 };
+        \\const Alias2: type = u32;
+        \\const alias: type = u32;
+        \\const _private = other.x;
+        \\const @"" = other.x;
     , &.{
-        .{ 1, .naming }, .{ 3, .naming }, .{ 5, .naming }, .{ 7, .naming }, .{ 7, .naming }, .{ 8, .naming }, .{ 9, .naming }, .{ 10, .naming },
+        .{ 1, .naming }, .{ 3, .naming }, .{ 5, .naming },  .{ 7, .naming },  .{ 7, .naming },
+        .{ 8, .naming }, .{ 9, .naming }, .{ 10, .naming }, .{ 17, .naming }, .{ 18, .naming },
     });
+}
+
+test "captures and labels too" {
+    try Check.expect(check, "src/a.zig",
+        \\fn a() void {
+        \\    for (items, 0..) |*oneItem, i| use(oneItem, i);
+        \\    if (b()) |_| {} else |myError| use(myError);
+        \\    c() catch |err| use(err);
+        \\    outerLoop: while (d()) |x| {
+        \\        break :outerLoop;
+        \\    }
+        \\    inline for (types) |T| use(T);
+        \\}
+    , &.{ .{ 2, .naming }, .{ 3, .naming }, .{ 5, .naming } });
 }
