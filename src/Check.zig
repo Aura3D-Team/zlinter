@@ -24,15 +24,23 @@ pub const Finding = struct {
     rule: Rule,
     message: []const u8,
 
-    /// By file, then from top to bottom.
+    /// By file, then from top to bottom, and the same ones side by side.
     pub fn isBefore(_: void, a: Finding, b: Finding) bool {
         return switch (std.mem.order(u8, a.path, b.path)) {
             .lt => true,
             .gt => false,
-            .eq => if (a.line != b.line) a.line < b.line else a.column < b.column,
+            .eq => if (a.line != b.line)
+                a.line < b.line
+            else if (a.column != b.column)
+                a.column < b.column
+            else
+                @backingInt(a.rule) < @backingInt(b.rule),
         };
     }
 };
+
+/// For tests: a finding by its line and rule.
+pub const Expected = struct { usize, Rule };
 
 /// Says what is wrong at `token`, and what to do instead.
 pub fn report(self: Check, rule: Rule, token: std.zig.Ast.TokenIndex, comptime format: []const u8, args: anytype) Error!void {
@@ -51,7 +59,7 @@ pub fn expect(
     check: *const fn (Check) Error!void,
     path: []const u8,
     text: [:0]const u8,
-    expected: []const struct { usize, Rule },
+    expected: []const Expected,
 ) !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -60,11 +68,15 @@ pub fn expect(
     var findings: std.ArrayList(Finding) = .empty;
     try check(.{ .arena = arena.allocator(), .source = &source, .hooks = &.empty, .owners = &.empty, .findings = &findings });
     std.mem.sort(Finding, findings.items, {}, Finding.isBefore);
+    try expectFindings(expected, findings.items);
+}
 
+/// For tests: compares lines and rules.
+pub fn expectFindings(expected: []const Expected, findings: []const Finding) !void {
     // lint: allow(debug_print) only tests call this
-    errdefer for (findings.items) |found| std.debug.print("{d}: {s} [{t}]\n", .{ found.line, found.message, found.rule });
-    try std.testing.expectEqual(expected.len, findings.items.len);
-    for (expected, findings.items) |want, found| {
+    errdefer for (findings) |found| std.debug.print("{d}: {s} [{t}]\n", .{ found.line, found.message, found.rule });
+    try std.testing.expectEqual(expected.len, findings.len);
+    for (expected, findings) |want, found| {
         try std.testing.expectEqual(want[0], found.line);
         try std.testing.expectEqual(want[1], found.rule);
     }
