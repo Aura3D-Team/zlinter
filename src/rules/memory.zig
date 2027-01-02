@@ -1,6 +1,6 @@
 //! Leaks when something fails halfway, and memory used before it is set. The parser knows no types, so these
-//! go by names: a call to `alloc`, `create`, `dupe`, `init`, `open` or `load` acquires something, unless an arena takes
-//! part in it.
+//! go by names: a call to `alloc`, `clone`, `create`, `dupe`, `init`, `open` or `load` acquires something, unless an arena
+//! takes part in it.
 
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -33,9 +33,9 @@ pub fn check(c: Check) Check.Error!void {
     for (tree.tokens.items(.tag), 0..) |tag, i| {
         const token: Token = @intCast(i);
         if (tag != .builtin or source.isTest(token) or source.isExplained(token)) continue;
-        for ([_][]const u8{ "@constCast", "@volatileCast", "@ptrFromInt", "@setRuntimeSafety" }) |builtin|
-            if (source.isBuiltin(token, builtin))
-                try c.report(.unsafe_builtin, token, "{s} turns off a check: say in a comment why it holds here", .{builtin});
+        const builtin = tree.tokenSlice(token);
+        if (Source.isOneOf(builtin, &.{ "@constCast", "@volatileCast", "@ptrFromInt", "@setRuntimeSafety" }))
+            try c.report(.unsafe_builtin, token, "{s} turns off a check: say in a comment why it holds here", .{builtin});
     }
 }
 
@@ -64,8 +64,8 @@ fn isAcquisition(source: *const Source, node: Node.Index) bool {
 }
 
 fn isAcquiring(name: []const u8) bool {
-    for ([_][]const u8{ "alignedAlloc", "toOwnedSlice" }) |whole| if (std.mem.eql(u8, name, whole)) return true;
-    for ([_][]const u8{ "alloc", "create", "dupe", "init", "open", "load" }) |word| {
+    if (Source.isOneOf(name, &.{ "alignedAlloc", "toOwnedSlice" })) return true;
+    for ([_][]const u8{ "alloc", "clone", "create", "dupe", "init", "open", "load" }) |word| {
         if (!std.mem.startsWith(u8, name, word)) continue;
         // `initial` is another word.
         if (name.len == word.len or !std.ascii.isLower(name[word.len])) return true;
@@ -97,8 +97,9 @@ fn leakInBlock(c: Check, statement: Node.Index, rest: []const Node.Index) Check.
             else => {
                 if (source.failureIn(span)) |failure| {
                     // `catch |err| { release(x); return err; }` did it by hand.
+                    const caught = source.find(.{ .first = span.first, .last = failure }, .keyword_catch) orelse span.first;
                     const is_released = tree.tokenTag(failure) == .keyword_return and
-                        source.findVariable(.{ .first = span.first, .last = failure }, holder) != null;
+                        source.findVariable(.{ .first = caught, .last = failure }, holder) != null;
                     if (is_released) continue;
                     return c.report(
                         .missing_errdefer,
@@ -241,9 +242,27 @@ fn undefinedUse(c: Check, statements: []const Node.Index) Check.Error!void {
             const other = source.tree.fullVarDecl(later) orelse break later;
             if (!isUndefined(source, other.ast.init_node)) break later;
         } else null;
-        if (first_use) |use| if (source.findVariable(source.span(use), source.name(token)) != null) continue;
+        if (first_use) |use| if (fills(source, use, source.name(token))) continue;
         try c.report(.undefined_use, token, "the next statement does not fill `{s}`: declare it there", .{source.name(token)});
     }
+}
+
+/// Whether `statement` may set `name`. One that only reads it, such as `x = x + 1`, does not.
+fn fills(source: *const Source, statement: Node.Index, name: []const u8) bool {
+    const tree = &source.tree;
+    switch (tree.nodeTag(statement)) {
+        .assign => {
+            const target, const value = tree.nodeData(statement).node_and_node;
+            const is_target = tree.nodeTag(target) == .identifier and source.isVariable(tree.nodeMainToken(target), name);
+            if (is_target) return source.findVariable(source.span(value), name) == null;
+        },
+        .assign_add, .assign_sub, .assign_mul, .assign_div, .assign_bit_or, .assign_bit_and, .assign_bit_xor => {
+            const target = tree.nodeData(statement).node_and_node[0];
+            if (tree.nodeTag(target) == .identifier and source.isVariable(tree.nodeMainToken(target), name)) return false;
+        },
+        else => {},
+    }
+    return source.findVariable(source.span(statement), name) != null;
 }
 
 test "what was acquired is released when a later step fails" {
@@ -290,7 +309,12 @@ test "what was acquired is released when a later step fails" {
         \\    self.b = try gpa.alloc(u8, 4);
         \\    return self;
         \\}
-    , &.{ .{ 3, .missing_errdefer }, .{ 33, .missing_errdefer } });
+        \\fn copied(gpa: Allocator, list: *List) !List {
+        \\    const copy = try list.clone(gpa);
+        \\    check(copy.items) catch |e| return e;
+        \\    return copy;
+        \\}
+    , &.{ .{ 3, .missing_errdefer }, .{ 33, .missing_errdefer }, .{ 45, .missing_errdefer } });
 }
 
 test "a list that acquires twice leaks the first" {
@@ -323,8 +347,14 @@ test "undefined is filled at once, or explained" {
         \\    var z: u32 = undefined;
         \\    other();
         \\    fill(&z);
+        \\    var w: u32 = undefined;
+        \\    w = w + 1;
+        \\    var v: u32 = undefined;
+        \\    v += 1;
+        \\    var u: u32 = undefined;
+        \\    u = next();
         \\}
-    , &.{ .{ 1, .undefined_field }, .{ 9, .undefined_use } });
+    , &.{ .{ 1, .undefined_field }, .{ 9, .undefined_use }, .{ 12, .undefined_use }, .{ 14, .undefined_use } });
 }
 
 test "builtins that turn off checks need a reason" {
