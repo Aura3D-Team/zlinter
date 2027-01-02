@@ -84,10 +84,17 @@ fn typeLayout(source: *const Source, node: Node.Index, depth: usize) ?Layout {
         return .{ .size = std.math.mul(u64, element.size, count) catch return null, .alignment = element.alignment };
     }
     if (tree.nodeTag(node) == .identifier) {
-        const name = source.name(tree.nodeMainToken(node));
-        return builtin_types.get(name) orelse typeLayout(source, declared(source, name) orelse return null, depth + 1);
+        const token = tree.nodeMainToken(node);
+        const name = source.name(token);
+        return builtin_types.get(name) orelse typeLayout(source, source.declared(name, token) orelse return null, depth + 1);
     }
     var buffer: [2]Node.Index = undefined;
+    if (tree.builtinCallParams(&buffer, node)) |arguments| {
+        if (!source.isBuiltin(tree.nodeMainToken(node), "@Vector") or arguments.len != 2) return null;
+        const element = typeLayout(source, arguments[1], depth + 1) orelse return null;
+        const size = std.math.mul(u64, element.size, number(source, arguments[0], depth + 1) orelse return null) catch return null;
+        return .ofNumber(std.math.ceilPowerOfTwo(u64, @max(size, 1)) catch return null);
+    }
     const container = tree.fullContainerDecl(&buffer, node) orelse return null;
     // `enum(u32)` and `packed struct(u32)`, which is `bitpack` from Zig 0.18 on, are what they are made of.
     if (container.ast.arg.unwrap()) |backing| return typeLayout(source, backing, depth + 1);
@@ -105,12 +112,14 @@ fn typeLayout(source: *const Source, node: Node.Index, depth: usize) ?Layout {
 }
 
 const builtin_types: std.StaticStringMap(Layout) = .initComptime(.{
-    .{ "u8", Layout.ofNumber(1) },    .{ "i8", Layout.ofNumber(1) },     .{ "bool", Layout.ofNumber(1) },
-    .{ "u16", Layout.ofNumber(2) },   .{ "i16", Layout.ofNumber(2) },    .{ "f16", Layout.ofNumber(2) },
-    .{ "u32", Layout.ofNumber(4) },   .{ "i32", Layout.ofNumber(4) },    .{ "f32", Layout.ofNumber(4) },
-    .{ "c_int", Layout.ofNumber(4) }, .{ "c_uint", Layout.ofNumber(4) }, .{ "u64", Layout.ofNumber(8) },
-    .{ "i64", Layout.ofNumber(8) },   .{ "f64", Layout.ofNumber(8) },    .{ "usize", Layout.pointer },
-    .{ "isize", Layout.pointer },
+    .{ "u8", Layout.ofNumber(1) },      .{ "i8", Layout.ofNumber(1) },       .{ "bool", Layout.ofNumber(1) },
+    .{ "u16", Layout.ofNumber(2) },     .{ "i16", Layout.ofNumber(2) },      .{ "f16", Layout.ofNumber(2) },
+    .{ "u32", Layout.ofNumber(4) },     .{ "i32", Layout.ofNumber(4) },      .{ "f32", Layout.ofNumber(4) },
+    .{ "c_int", Layout.ofNumber(4) },   .{ "c_uint", Layout.ofNumber(4) },   .{ "u64", Layout.ofNumber(8) },
+    .{ "i64", Layout.ofNumber(8) },     .{ "f64", Layout.ofNumber(8) },      .{ "usize", Layout.pointer },
+    .{ "isize", Layout.pointer },       .{ "u128", Layout.ofNumber(16) },    .{ "i128", Layout.ofNumber(16) },
+    .{ "c_short", Layout.ofNumber(2) }, .{ "c_ushort", Layout.ofNumber(2) }, .{ "c_longlong", Layout.ofNumber(8) },
+    // `c_long` has 4 bytes on Windows and 8 elsewhere: no padding is right for both.
 });
 
 fn number(source: *const Source, node: Node.Index, depth: usize) ?u64 {
@@ -118,18 +127,15 @@ fn number(source: *const Source, node: Node.Index, depth: usize) ?u64 {
     const token = source.tree.nodeMainToken(node);
     return switch (source.tree.nodeTag(node)) {
         .number_literal => std.fmt.parseInt(u64, source.tree.tokenSlice(token), 0) catch null,
-        .identifier => number(source, declared(source, source.name(token)) orelse return null, depth + 1),
+        .identifier => number(source, source.declared(source.name(token), token) orelse return null, depth + 1),
+        .mul, .add => |tag| {
+            const sides = source.tree.nodeData(node).node_and_node;
+            const a = number(source, sides[0], depth + 1) orelse return null;
+            const b = number(source, sides[1], depth + 1) orelse return null;
+            return (if (tag == .mul) std.math.mul(u64, a, b) else std.math.add(u64, a, b)) catch null;
+        },
         else => null,
     };
-}
-
-/// The value of `const name = ...` in this file.
-fn declared(source: *const Source, name: []const u8) ?Node.Index {
-    for (0..source.tree.nodes.len) |i| {
-        const declaration = source.tree.fullVarDecl(source.nodeAt(i)) orelse continue;
-        if (std.mem.eql(u8, source.name(declaration.ast.mut_token + 1), name)) return declaration.ast.init_node.unwrap();
-    }
-    return null;
 }
 
 fn isExtern(tree: *const Ast, container: Ast.full.ContainerDecl, kind: std.zig.Token.Tag) bool {
@@ -146,9 +152,12 @@ test "bytes that no field names are reported" {
         \\const Lights = extern struct { count: u32, address: u64 };
         \\const Step = extern struct { offset: u64, count: u32 };
         \\const Nested = extern struct { before: u32, step: Step };
+        \\const Wide = extern struct { before: u32, at: @Vector(4, f32) };
+        \\const Long = extern struct { rows: [3 * 1]f32, id: u128 };
     ;
     try Check.expect(check, "src/a.zig", text, &.{
         .{ 3, .hidden_padding }, .{ 5, .hidden_padding }, .{ 6, .hidden_padding }, .{ 7, .hidden_padding },
+        .{ 8, .hidden_padding }, .{ 9, .hidden_padding },
     });
 }
 
@@ -167,6 +176,8 @@ test "a struct that names all its bytes is fine" {
         \\const Plain = struct { count: u32, address: u64 };
         \\const Unknown = extern struct { a: u32, b: other.Type, c: u64 };
         \\const Endless = extern struct { inner: Endless, count: u32 };
+        \\fn a() void { const T = u64; const A = extern struct { a: T, b: T }; }
+        \\fn b() void { const T = u32; const B = extern struct { a: u32, b: T, c: u64 }; }
     ;
     try Check.expect(check, "src/a.zig", text, &.{});
 }
