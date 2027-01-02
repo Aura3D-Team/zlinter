@@ -18,6 +18,8 @@ tree: Ast,
 lines: []const Line,
 functions: []const Function,
 tests: []const Span,
+/// Where the first test at the bottom of the file begins. Those inside a type do not count.
+first_test: ?Token,
 /// What `defer` and `errdefer` run.
 deferred: []const Span,
 
@@ -35,8 +37,8 @@ pub const Kind = enum {
         if (std.mem.eql(u8, file, "build.zig")) return .build;
         var folders = std.mem.splitScalar(u8, path[0 .. path.len - file.len], '/');
         while (folders.next()) |folder| {
-            if (std.mem.eql(u8, folder, "tests")) return .@"test";
-            for ([_][]const u8{ "examples", "bench", "tools", "template" }) |app| if (std.mem.eql(u8, folder, app)) return .app;
+            if (isOneOf(folder, &.{ "test", "tests" })) return .@"test";
+            if (isOneOf(folder, &.{ "bench", "benchmarks", "example", "examples", "scripts", "template", "tools" })) return .app;
         }
         return if (std.mem.eql(u8, file, "main.zig")) .app else .library;
     }
@@ -80,6 +82,7 @@ pub fn init(arena: std.mem.Allocator, path: []const u8, text: [:0]const u8) std.
         .lines = &.{},
         .functions = &.{},
         .tests = &.{},
+        .first_test = null,
         .deferred = &.{},
     };
     self.lines = try linesOf(arena, &self.tree);
@@ -109,6 +112,9 @@ pub fn init(arena: std.mem.Allocator, path: []const u8, text: [:0]const u8) std.
     self.functions = functions.items;
     self.tests = tests.items;
     self.deferred = deferred.items;
+    self.first_test = for (self.tree.rootDecls()) |node| {
+        if (self.tree.nodeTag(node) == .test_decl) break self.tree.firstToken(node);
+    } else null;
     return self;
 }
 
@@ -166,6 +172,12 @@ pub fn name(self: *const Source, token: Token) []const u8 {
     return if (std.mem.startsWith(u8, slice, "@\"")) slice[2 .. slice.len - 1] else slice;
 }
 
+/// Whether `text` is among `names`.
+pub fn isOneOf(text: []const u8, names: []const []const u8) bool {
+    for (names) |each| if (std.mem.eql(u8, text, each)) return true;
+    return false;
+}
+
 /// Whether the tokens from `first` on are these.
 pub fn isAt(self: *const Source, first: Token, tags: []const std.zig.Token.Tag) bool {
     const all = self.tree.tokens.items(.tag);
@@ -207,7 +219,7 @@ pub fn isVariable(self: *const Source, token: Token, variable: []const u8) bool 
     return self.tree.tokenTag(token - 1) != .period and !is_label;
 }
 
-/// Where an error leaves the function: `try`, `return error.X`, `return err`.
+/// Where an error leaves the function: `try`, `return error.X`, `return err` after `catch |err|`.
 pub fn failureIn(self: *const Source, where: Span) ?Token {
     for (where.first..where.last + 1) |i| {
         const token: Token = @intCast(i);
@@ -215,12 +227,27 @@ pub fn failureIn(self: *const Source, where: Span) ?Token {
             .keyword_try => return token,
             .keyword_return => {
                 if (self.isAt(token + 1, &.{ .keyword_error, .period })) return token;
-                if (self.isAt(token + 1, &.{.identifier}) and std.mem.eql(u8, self.name(token + 1), "err")) return token;
+                if (!self.isAt(token + 1, &.{.identifier}) or self.isAt(token + 2, &.{.period}) or self.isAt(token + 2, &.{.l_paren})) continue;
+                if (std.mem.eql(u8, self.name(token + 1), "err") or self.isCaughtError(token + 1)) return token;
             },
             else => {},
         }
     }
     return null;
+}
+
+/// Whether the variable at `token` is what a `catch` or an `else` above it caught.
+fn isCaughtError(self: *const Source, token: Token) bool {
+    const function = self.enclosingFunction(token) orelse return false;
+    for (function.span.first..token) |i| {
+        const at: Token = @intCast(i);
+        switch (self.tree.tokenTag(at)) {
+            .keyword_catch, .keyword_else => {},
+            else => continue,
+        }
+        if (self.isAt(at + 1, &.{ .pipe, .identifier, .pipe }) and std.mem.eql(u8, self.name(at + 2), self.name(token))) return true;
+    }
+    return false;
 }
 
 /// The innermost function around `token`.
@@ -233,12 +260,11 @@ pub fn enclosingFunction(self: *const Source, token: Token) ?Function {
     return innermost;
 }
 
-/// In a test, in a file of tests, or below the first test, where only its helpers are. A panic or a leak there fails the
-/// test, which is its job.
+/// In a test, in a file of tests, or below the first test of the file, where only its helpers are. A panic or a leak there
+/// fails the test, which is its job.
 pub fn isTest(self: *const Source, token: Token) bool {
-    if (self.kind == .@"test") return true;
-    for (self.tests) |each| if (token >= each.first) return true;
-    return false;
+    if (self.kind == .@"test" or isIn(self.tests, token)) return true;
+    return token >= self.first_test orelse return false;
 }
 
 /// In a `deinit`, or run by `defer`: nobody is left to take an error.
@@ -284,6 +310,24 @@ fn hasReasonAbove(self: *const Source, line: usize) bool {
 fn isReason(line: Line) bool {
     const comment = line.comment orelse return false;
     return comment.len != 0 and !std.mem.startsWith(u8, comment, "lint:");
+}
+
+/// The value of `const name = ...`, as code at `at` finds it: in its own functions first, then outside of them.
+pub fn declared(self: *const Source, wanted: []const u8, at: Token) ?Node.Index {
+    var found: ?Node.Index = null;
+    var innermost: Token = 0;
+    for (0..self.tree.nodes.len) |i| {
+        const declaration = self.tree.fullVarDecl(self.nodeAt(i)) orelse continue;
+        if (!std.mem.eql(u8, self.name(declaration.ast.mut_token + 1), wanted)) continue;
+        const first = if (self.enclosingFunction(declaration.ast.mut_token)) |function| first: {
+            if (!function.span.contains(at)) continue;
+            break :first function.span.first;
+        } else 0;
+        if (found != null and first <= innermost) continue;
+        found = declaration.ast.init_node.unwrap();
+        innermost = first;
+    }
+    return found;
 }
 
 /// Whether a variable is an array, as far as its declaration says.
@@ -339,6 +383,22 @@ test "a comment explains its line, and the statement below it" {
         count += 1;
     };
     try std.testing.expectEqual([2]bool{ true, false }, explained);
+}
+
+test "a test inside a type hides only itself" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const source: Source = try .init(arena.allocator(), "src/a.zig",
+        \\const Inner = struct { test { a(); } };
+        \\fn b() void {}
+        \\test { c(); }
+        \\fn d() void {}
+    );
+    for (source.tree.tokens.items(.tag), 0..) |tag, i| {
+        if (tag != .identifier or source.name(@intCast(i)).len != 1) continue;
+        const is_test = source.name(@intCast(i))[0] != 'b';
+        try std.testing.expectEqual(is_test, source.isTest(@intCast(i)));
+    }
 }
 
 test "what a file is for follows from its path" {
