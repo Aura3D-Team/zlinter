@@ -9,6 +9,9 @@ pub fn build(b: *std.Build) void {
         .target = b.standardTargetOptions(.{}),
         .optimize = b.standardOptimizeOption(.{}),
     });
+    const options = b.addOptions();
+    options.addOption([]const u8, "zlinter_version", @import("build.zig.zon").version);
+    module.addOptions("build_options", options);
     // A test checks that it explains every rule.
     module.addAnonymousImport("PROJECT_STANDARDS.md", .{ .root_source_file = b.path("PROJECT_STANDARDS.md") });
     const program = b.addExecutable(.{ .name = "zlinter", .root_module = module });

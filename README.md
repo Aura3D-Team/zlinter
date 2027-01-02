@@ -124,7 +124,7 @@ Every night CI builds it with the latest Zig, to find out early what a new versi
 | Command | |
 |---|---|
 | `zig build` | the program, in `zig-out/bin` |
-| `zig build run -- ../zui` | check a folder |
+| `zig build run -- ../zui` | check a folder. Exits with 1 when there are problems, and with 2 when it could not look |
 | `zig build test` | unit tests: rules on code that breaks them and code that does not |
 | `zig build test-leaks` | the same, with each allocation failing in turn |
 | `zig build lint` | check this repository with itself |
