@@ -1,0 +1,2 @@
+# Zig files end their lines alike everywhere: the linter refuses the others.
+* text=auto eol=lf
