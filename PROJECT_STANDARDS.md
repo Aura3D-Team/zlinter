@@ -172,8 +172,8 @@ tests/                # integration tests (when added)
 
 A file, a network message or a user's text may be broken on purpose. Release builds without safety checks do not stop at a wrong cast or an overflow: they go on and corrupt memory. In a library file that reads such data:
 
-- `@intCast`, `@intFromFloat` and `@fromBackingInt` need a check or a comment that says what bounds the value (`unchecked_cast`). Prefer `std.math.cast`, which gives null, or `std.math.lossyCast`, which clamps.
-- The size of an allocation must not overflow, or what is allocated is smaller than what is written (`unchecked_size`). Use `std.math.mul` and `std.math.add`.
+- `@intCast`, `@intFromFloat`, `@fromBackingInt` and `@enumFromInt` need a check or a comment that says what bounds the value (`unchecked_cast`). Prefer `std.math.cast`, which gives null, or `std.math.lossyCast`, which clamps.
+- The size of an allocation must not overflow, or what is allocated is smaller than what is written (`unchecked_size`). Use `std.math.mul`, `std.math.add` and `std.math.sub`.
 - Check an index before using it, and give counts a limit, so that a small file cannot ask for gigabytes.
 
 ## 7. Comptime and Generics
