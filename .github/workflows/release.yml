@@ -5,7 +5,14 @@ on:
     tags: ["v*"]
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
   release:
+    needs: ci
     # A GitHub release for the tag, described by its part of CHANGELOG.md.
     uses: Aura3D-Team/aura3d/.github/workflows/release.yml@main
     permissions:

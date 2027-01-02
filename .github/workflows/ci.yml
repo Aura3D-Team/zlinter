@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  # For release.yml.
+  workflow_call:
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
 
 jobs:
   zig:
@@ -11,4 +18,6 @@ jobs:
     uses: Aura3D-Team/aura3d/.github/workflows/zig.yml@main
     with:
       targets: x86_64-windows-gnu aarch64-macos
-    secrets: inherit
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
