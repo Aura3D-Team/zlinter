@@ -59,17 +59,10 @@ In `build.zig.zon`, add `.lazy = true` to the entry this writes, so that only th
 At the end of `build` in `build.zig`:
 
 ```zig
-if (b.isRoot()) if (b.lazyDependency("zlinter", .{ .optimize = .ReleaseSafe })) |zlinter| {
-    const lint = b.addRunArtifact(zlinter.artifact("zlinter"));
-    lint.addPassthruArgs();
-    b.step("lint", "Check the code against PROJECT_STANDARDS.md (-- --fix formats it)").dependOn(&lint.step);
-
-    const leaks = b.addTest(.{ .root_module = module, .test_runner = .{ .path = zlinter.namedLazyPath("leak_runner"), .mode = .simple } });
-    b.step("test-leaks", "Run the tests with each allocation failing in turn").dependOn(&b.addRunArtifact(leaks).step);
-};
+if (b.isRoot()) if (b.lazyImport(@This(), "zlinter")) |zlinter| zlinter.addSteps(b, &.{module});
 ```
 
-`lazyDependency` rather than `lazyImport`: that one stops the build of everybody who does not have zlinter.
+It adds the steps `lint` and `test-leaks`, the second for the tests in the modules it is given. Keep the `if (b.isRoot())`: with it, whoever uses your package neither needs zlinter nor downloads it.
 
 | Command | |
 |---|---|
