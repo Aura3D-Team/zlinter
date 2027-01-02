@@ -107,7 +107,7 @@ const File = struct {
     /// `if (map.getPtr(key)) |item| { ... }`
     fn payload(self: File, token: ?Token, condition: Node.Index, body: Node.Index) Check.Error!void {
         var two: [2]Node.Index = undefined;
-        const statements = self.c.source.tree.blockStatements(&two, body) orelse return;
+        const statements = self.c.source.tree.blockStatements(&two, body) orelse &.{body};
         var loan: Loan = .{
             .name = self.c.source.name(token orelse return),
             .owner = try self.ownerOf(condition) orelse return,
@@ -119,7 +119,7 @@ const File = struct {
     fn elements(self: File, loop: std.zig.Ast.full.For) Check.Error!void {
         const source = self.c.source;
         var two: [2]Node.Index = undefined;
-        const statements = source.tree.blockStatements(&two, loop.ast.then_expr) orelse return;
+        const statements = source.tree.blockStatements(&two, loop.ast.then_expr) orelse &.{loop.ast.then_expr};
         var token = loop.payload_token;
         for (loop.ast.inputs) |input| {
             const is_pointer = source.isAt(token, &.{.asterisk});
@@ -180,7 +180,7 @@ const File = struct {
         const call = tree.fullCall(&one, node) orelse return null;
         if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
         const receiver, const method = tree.nodeData(call.ast.fn_expr).node_and_token;
-        return if (isOneOf(source.name(method), &lending)) Path.of(self.c.arena, source, receiver) else null;
+        return if (Source.isOneOf(source.name(method), &lending)) Path.of(self.c.arena, source, receiver) else null;
     }
 
     /// The list or map that has `node` in it: `list.items[0].field`.
@@ -196,7 +196,7 @@ const File = struct {
     /// Whether the call at `token` may move what is in `owner`: `owner.append(...)`, or a method of this file that does.
     fn moves(self: File, owner: Path, token: Token, depth: usize) bool {
         const source = self.c.source;
-        if (owner.methodAt(source, token)) |method| return isOneOf(source.name(method), &moving);
+        if (owner.methodAt(source, token)) |method| return Source.isOneOf(source.name(method), &moving);
         if (owner.fields.len == 0 or depth == 0) return false;
         const method = (Path{ .root = owner.root }).methodAt(source, token) orelse return false;
         for (source.functions) |function| {
@@ -316,14 +316,54 @@ const File = struct {
             const token: Token = @intCast(i);
             if (!source.isVariable(token, name) or source.isAt(token + 1, &.{.equal})) continue;
             const has_field = source.isAt(token + 1, &.{ .period, .identifier });
-            if (has_field and isOneOf(source.name(token + 2), &.{ "len", "found_existing", "index" })) continue;
+            if (has_field and Source.isOneOf(source.name(token + 2), &.{ "len", "found_existing", "index" })) continue;
             return token;
         }
         return null;
     }
 };
 
-fn isOneOf(name: []const u8, names: []const []const u8) bool {
-    for (names) |each| if (std.mem.eql(u8, name, each)) return true;
-    return false;
+test "a pointer into a list that grew is not used again" {
+    try Check.expect(check, "src/a.zig",
+        \\fn kept(gpa: Allocator, list: *List) !void {
+        \\    const first = &list.items[0];
+        \\    try list.append(gpa, 1);
+        \\    first.* = 2;
+        \\}
+        \\fn again(gpa: Allocator, list: *List) !void {
+        \\    var first = &list.items[0];
+        \\    try list.append(gpa, 1);
+        \\    first = &list.items[0];
+        \\    first.* = 2;
+        \\}
+        \\fn found(gpa: Allocator, map: *Map) !void {
+        \\    if (map.getPtr(1)) |value| {
+        \\        try map.put(gpa, 2, 3);
+        \\        value.* = 4;
+        \\    }
+        \\}
+        \\fn byMethod(self: *Tree) !void {
+        \\    self.nodes.items[0].child = try self.addNode();
+        \\}
+        \\fn addNode(self: *Tree) !usize {
+        \\    try self.nodes.append(self.gpa, .{});
+        \\    return self.nodes.items.len - 1;
+        \\}
+    , &.{ .{ 4, .stale_pointer }, .{ 15, .stale_pointer }, .{ 19, .stale_pointer } });
+}
+
+test "a loop over a list does not grow it, with braces or without" {
+    try Check.expect(check, "src/a.zig",
+        \\fn doubled(gpa: Allocator, list: *List) !void {
+        \\    for (list.items) |x| try list.append(gpa, x);
+        \\    for (list.items) |x| {
+        \\        try list.append(gpa, x);
+        \\    }
+        \\    for (list.items) |x| {
+        \\        if (x == 1) return list.append(gpa, x);
+        \\    }
+        \\    for (0..list.items.len) |i| try list.append(gpa, list.items[i]);
+        \\    for (list.items) |x| try other.append(gpa, x);
+        \\}
+    , &.{ .{ 2, .stale_pointer }, .{ 4, .stale_pointer } });
 }
