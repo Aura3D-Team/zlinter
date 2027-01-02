@@ -2,7 +2,7 @@
 //! once per allocation, and that one fails. The tests stay as they are. In `build.zig`:
 //!
 //! ```zig
-//! b.addTest(.{ .root_module = module, .test_runner = .{ .path = zlinter.namedLazyPath("leak_runner"), .mode = .simple } })
+//! if (b.isRoot()) if (b.lazyImport(@This(), "zlinter")) |zlinter| zlinter.addSteps(b, &.{module});
 //! ```
 //!
 //! What it reports, for each run:
@@ -10,7 +10,8 @@
 //! - a crash: a test that uses `.?` or `catch unreachable` on what may now be missing, or code that does
 //! - an error other than `OutOfMemory`: the caller is told that its file is broken when only the memory ran out
 //!
-//! It only sees `std.testing.allocator`: not the malloc of C code, nor objects of the GPU.
+//! It only sees `std.testing.allocator`: not the malloc of C code, nor objects of the GPU. And a function that hides the
+//! failure, as `catch return false` does, passes: nobody can tell that it gave up.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -33,6 +34,7 @@ var is_quiet: std.atomic.Value(bool) = .init(false);
 
 pub fn main(init: std.process.Init.Minimal) void {
     var tests_found: usize = 0;
+    var tests_skipped: usize = 0;
     var failures: usize = 0;
     for (builtin.test_functions) |test_fn| {
         test_name = test_fn.name;
@@ -40,7 +42,10 @@ pub fn main(init: std.process.Init.Minimal) void {
         const normal = run(init, test_fn, null);
         test_allocations = normal.allocations;
         if (normal.err) |err| {
-            if (err == error.SkipZigTest) continue;
+            if (err == error.SkipZigTest) {
+                tests_skipped += 1;
+                continue;
+            }
             std.debug.print("error: \"{s}\" fails with all the memory it wants: {t}. See `zig build test`\n", .{ test_name, err });
             found += 1;
         } else for (0..normal.allocations) |index| {
@@ -57,7 +62,23 @@ pub fn main(init: std.process.Init.Minimal) void {
         std.debug.print("{d} of {d} tests have problems when memory runs out\n", .{ tests_found, builtin.test_functions.len });
         std.process.exit(1);
     }
-    std.debug.print("{d} tests: nothing leaks with any of {d} allocations failing\n", .{ builtin.test_functions.len, failures });
+    const tests_run = builtin.test_functions.len - tests_skipped;
+    std.debug.print("{d} tests: nothing leaks with any of {d} allocations failing\n", .{ tests_run, failures });
+    if (tests_skipped != 0) std.debug.print("{d} tests were skipped, so nothing is known about what they test\n", .{tests_skipped});
+}
+
+/// For `std.testing.fuzz`, which looks for it here: what the test is given, and nothing at all.
+pub fn fuzz(
+    context: anytype,
+    comptime testOne: fn (context: @TypeOf(context), *testing.Smith) anyerror!void,
+    options: testing.FuzzInputOptions,
+) anyerror!void {
+    for (options.corpus) |input| {
+        var given: testing.Smith = .{ .in = input };
+        try testOne(context, &given);
+    }
+    var empty: testing.Smith = .{ .in = "" };
+    try testOne(context, &empty);
 }
 
 const Outcome = struct { err: ?anyerror, allocations: usize };
